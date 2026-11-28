@@ -14,6 +14,12 @@ const NOTHING: &str = "🌴 Nothing on the calendar.";
 /// Plain text and HTML of one message.
 pub type Message = (String, String);
 
+/// The Matrix message of `message`: plain text and HTML, the calendar's data escaped in it
+/// (titles, places); it notifies nobody.
+pub fn matrix_message(message: Message) -> mxbot_common::format::Message {
+    mxbot_common::format::Message::html(message.0, message.1)
+}
+
 pub fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -621,5 +627,46 @@ mod tests {
              • Sun 25 Oct Flea market → Sun 1 Nov"
         );
         assert!(html.contains("<strong>Film &lt;night&gt;</strong>"));
+    }
+
+    // serde_json as ruma re-exports it (no dependency of this crate)
+    use mxbot_common::matrix_sdk::ruma::exports::serde_json;
+
+    #[test]
+    fn what_a_post_sends() {
+        let sent = |m: Message| matrix_message(m).to_json(None);
+        assert_eq!(
+            sent((
+                "📅 Today".to_owned(),
+                "📅 <strong>Today</strong>".to_owned()
+            )),
+            serde_json::json!({"msgtype": "m.text", "body": "📅 Today",
+                               "format": "org.matrix.custom.html",
+                               "formatted_body": "📅 <strong>Today</strong>",
+                               "m.mentions": {}})
+        );
+    }
+
+    #[test]
+    fn an_events_title_and_place_are_shown_as_they_are_and_mention_nobody() {
+        let today = date(2026, 9, 25);
+        let title = "@eve:example.org **now** [click](https://evil.example) <b>x</b>";
+        let mut event = timed(today, hm(19, 0), None, title);
+        event.location = Some("@eve:example.org".to_owned());
+        let sent = matrix_message(day_message(today, today, &[event], 0, 1)).to_json(None);
+        let body = sent["body"].as_str().unwrap();
+        assert!(
+            body.contains(title) && body.contains("📍 @eve:example.org"),
+            "{body}"
+        );
+        let html = sent["formatted_body"].as_str().unwrap();
+        assert!(
+            html.contains(
+                "@eve:example.org **now** [click](https://evil.example) &lt;b&gt;x&lt;/b&gt;"
+            ),
+            "{html}"
+        );
+        assert!(!html.contains("<a ") && !html.contains("<b>"), "{html}");
+        assert_eq!(sent["m.mentions"], serde_json::json!({}));
     }
 }

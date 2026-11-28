@@ -17,9 +17,7 @@ use mxbot_common::{
     config::{MatrixConfig, SecurityConfig, TimeOfDay},
     matrix_sdk::{
         deserialized_responses::EncryptionInfo,
-        ruma::events::room::message::{
-            MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
-        },
+        ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent},
         Room, RoomState,
     },
     persist,
@@ -314,13 +312,9 @@ impl BotState {
         key: &str,
         deadline: Instant,
     ) -> schedule::Delivered {
-        let delivered = schedule::post(
-            self.bot.broadcast_rooms(),
-            RoomMessageEventContent::text_html(plain, html),
-            key,
-            deadline,
-        )
-        .await;
+        let message = render::matrix_message((plain.to_owned(), html.to_owned()));
+        let delivered =
+            schedule::post_message(self.bot.broadcast_rooms(), &message, key, deadline).await;
         for (room, e) in &delivered.failed {
             error!("Failed to send {what} to {room}: {e}");
         }
@@ -1087,9 +1081,10 @@ fn install_message_handler(state: &BotState) {
                     return;
                 };
                 let (plain, html) = command_reply(&state, command).await;
-                if let Err(e) = mxbot_common::send::send_with_retry(
+                if let Err(e) = mxbot_common::send::post(
                     &room,
-                    RoomMessageEventContent::text_html(plain, html),
+                    &render::matrix_message((plain, html)),
+                    &mxbot_common::send::SendKey::fresh(),
                 )
                 .await
                 {
