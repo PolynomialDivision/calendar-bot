@@ -14,12 +14,9 @@ use std::{
 
 use mxbot_common::{
     clock::Zone,
+    command::{Commands, Spec},
     config::{MatrixConfig, SecurityConfig, TimeOfDay},
-    matrix_sdk::{
-        deserialized_responses::EncryptionInfo,
-        ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent},
-        Room, RoomState,
-    },
+    dispatch::{self, Call, Event, InboundBuilder},
     persist,
     schedule::{self, Delivery, Job, JsonLedger, Outcome, Rule, Slot},
     settings::Settings,
@@ -916,16 +913,35 @@ enum Command {
     Help,
 }
 
+/// The commands, read by the inbound pipeline: in any spelling, words after them ignored; a
+/// reply's quoted fallback makes a message no command. (The help is `render::help_message`.)
+const COMMANDS: Commands = Commands::flat(&[
+    Spec::new("today", "☀️", "today's events"),
+    Spec::new("week", "📆", "the next 7 days"),
+    Spec::new("month", "🗓️", "the rest of this month"),
+    Spec::new("next", "⏭️", "the next event"),
+    Spec::new("calendar", "📅", "this help")
+        .aliases(&["cal"])
+        .hidden(),
+])
+.raw_body();
+
+fn command_named(name: &str) -> Command {
+    match name {
+        "today" => Command::Today,
+        "week" => Command::Week,
+        "month" => Command::Month,
+        "next" => Command::Next,
+        _ => Command::Help,
+    }
+}
+
+#[cfg(test)]
 fn parse_command(body: &str) -> Option<Command> {
-    let word = body.split_whitespace().next()?.to_ascii_lowercase();
-    Some(match word.as_str() {
-        "!today" => Command::Today,
-        "!week" => Command::Week,
-        "!month" => Command::Month,
-        "!next" => Command::Next,
-        "!calendar" | "!cal" => Command::Help,
-        _ => return None,
-    })
+    match COMMANDS.parse(body) {
+        mxbot_common::command::Parsed::Run(invocation) => Some(command_named(invocation.spec.name)),
+        _ => None,
+    }
 }
 
 async fn command_reply(state: &BotState, command: Command) -> render::Message {
@@ -976,6 +992,7 @@ weekly_updates: post the rest of the week again after changes\n\
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     mxbot_common::logging::init("calendar_bot");
 
     let test_mode = std::env::args().any(|a| a == "--test");
@@ -1027,7 +1044,7 @@ async fn main() -> Result<()> {
         week: WeekStore::load(store_path.join("week.json")).await?,
     };
 
-    install_message_handler(&state);
+    inbound(&state).start().await?;
 
     for kind in [Summary::Daily, Summary::Weekly, Summary::Monthly] {
         // Test mode posts once and ends; otherwise a loop that ends restarts the bot.
@@ -1056,33 +1073,20 @@ async fn main() -> Result<()> {
     bot.run().await
 }
 
-fn install_message_handler(state: &BotState) {
+/// The commands, in any room the bot is in (the admin console runs in the pipeline).
+fn inbound(state: &BotState) -> InboundBuilder {
     let state = state.clone();
-    state.bot.client.clone().add_event_handler(
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
+    state.bot.inbound().commands(COMMANDS).on_command(
+        move |event: Event, command: dispatch::Command| {
             let state = state.clone();
             async move {
-                if room.state() != RoomState::Joined || ev.sender == state.bot.user_id {
-                    return;
-                }
-                if state
-                    .bot
-                    .admin
-                    .handle(&room, &ev, encryption.as_ref())
-                    .await
-                    == mxbot_common::admin::Dispatch::Handled
-                {
-                    return;
-                }
-                let MessageType::Text(text) = &ev.content.msgtype else {
+                let Call::Run { spec, .. } = command.call else {
                     return;
                 };
-                let Some(command) = parse_command(&text.body) else {
-                    return;
-                };
+                let command = command_named(spec.name);
                 let (plain, html) = command_reply(&state, command).await;
                 if let Err(e) = mxbot_common::send::post(
-                    &room,
+                    &event.room,
                     &render::matrix_message((plain, html)),
                     &mxbot_common::send::SendKey::fresh(),
                 )
@@ -1092,7 +1096,7 @@ fn install_message_handler(state: &BotState) {
                 }
             }
         },
-    );
+    )
 }
 
 #[cfg(test)]
