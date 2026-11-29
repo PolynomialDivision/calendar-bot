@@ -1,0 +1,253 @@
+//! What reaches the calendar commands and what they answer, against the mock homeserver.
+
+use super::*;
+use mxbot_common::{
+    matrix_sdk::ruma::{
+        event_id, events::room::message::RoomMessageEventContentWithoutRelation,
+        events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, RoomId,
+        TransactionId, UserId,
+    },
+    testing::{events, security, sync_timeline, Homeserver},
+};
+
+const HOUSE: &str = "!calendar:example.org";
+const ELSEWHERE: &str = "!elsewhere:example.org";
+const ADMIN_DM: &str = "!admin-dm:example.org";
+const ADMIN: &str = "@admin:example.org";
+const ALICE: &str = "@alice:example.org";
+
+struct Calendar {
+    server: Homeserver,
+    state: BotState,
+    store: PathBuf,
+}
+
+impl Drop for Calendar {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.store);
+    }
+}
+
+fn room(id: &str) -> &RoomId {
+    <&RoomId>::try_from(id).unwrap()
+}
+
+/// The bot in a room, another room and an admin's direct chat, without calendar sources,
+/// receiving as `main` does.
+async fn calendar_bot() -> Calendar {
+    let server = Homeserver::new().await;
+    let store = std::env::temp_dir().join(format!("calendar-inbound-{}", TransactionId::new()));
+    let bot = server
+        .start_bot(
+            &store,
+            &security(
+                "admin_users = [\"@admin:example.org\"]\nallowed_rooms = \"all\"\n[admin_dm]\nrequire_encryption = false",
+            ),
+        )
+        .await
+        .unwrap();
+    server.join(&bot, room(HOUSE)).await;
+    server.join(&bot, room(ELSEWHERE)).await;
+    server
+        .admin_dm(&bot, room(ADMIN_DM), &UserId::parse(ADMIN).unwrap())
+        .await;
+    server.accept_sends().await;
+    let config: CalendarConfig = toml::from_str("sources = []").unwrap();
+    let state = BotState {
+        bot,
+        http: reqwest::Client::new(),
+        schedule: Settings::load(store.join("settings.json"), Schedule::from_config(&config))
+            .await
+            .unwrap(),
+        config,
+        zone: Zone::DEFAULT,
+        posted: PostedStore::load(store.join("posted.json")).await.unwrap(),
+        week: WeekStore::load(store.join("week.json")).await.unwrap(),
+    };
+    install_message_handler(&state);
+    Calendar {
+        server,
+        state,
+        store,
+    }
+}
+
+impl Calendar {
+    /// `events` in `room`, one sync, handled.
+    async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
+        sync_timeline(
+            self.server.server(),
+            &self.state.bot.client,
+            room(room_id),
+            events,
+        )
+        .await;
+        self.server.settle().await;
+    }
+
+    /// What the bot sent, as (room, first line), in order.
+    async fn sent(&self) -> Vec<(String, String)> {
+        self.server
+            .sent()
+            .await
+            .into_iter()
+            .map(|sent| (sent.room.to_string(), sent.first_line().to_owned()))
+            .collect()
+    }
+}
+
+fn from(
+    room_id: &str,
+    sender: &str,
+) -> mxbot_common::testing::sdk_test::event_factory::EventFactory {
+    events(room(room_id), &UserId::parse(sender).unwrap())
+}
+
+fn line(room: &str, first: &str) -> (String, String) {
+    (room.to_owned(), first.to_owned())
+}
+
+const HELP: &str = "📅 Calendar";
+
+#[tokio::test]
+async fn what_the_calendar_answers_and_what_not() {
+    let calendar = calendar_bot().await;
+    let own = calendar.state.bot.user_id.to_string();
+    let alice = from(HOUSE, ALICE);
+    let two_days_ago = from(HOUSE, ALICE)
+        .server_ts(u64::from(MilliSecondsSinceUnixEpoch::now().0) - 2 * 24 * 3600 * 1000);
+    calendar
+        .deliver(
+            HOUSE,
+            vec![
+                alice
+                    .text_msg("!calendar")
+                    .event_id(event_id!("$help"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("!cal")
+                    .event_id(event_id!("$short"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("!CAL please")
+                    .event_id(event_id!("$loud"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("  !calendar")
+                    .event_id(event_id!("$spaced"))
+                    .into_raw_sync(),
+                from(HOUSE, &own)
+                    .text_msg("!cal")
+                    .event_id(event_id!("$own"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("* !cal")
+                    .edit(
+                        event_id!("$help"),
+                        RoomMessageEventContentWithoutRelation::text_plain("!cal"),
+                    )
+                    .event_id(event_id!("$edit"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("> <@bob:example.org> !cal\n\n!cal")
+                    .event_id(event_id!("$reply"))
+                    .into_raw_sync(),
+                alice
+                    .notice("!cal")
+                    .event_id(event_id!("$notice"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("!calendars")
+                    .event_id(event_id!("$other"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("!")
+                    .event_id(event_id!("$bang"))
+                    .into_raw_sync(),
+                alice
+                    .reaction(event_id!("$help"), "👍")
+                    .event_id(event_id!("$tap"))
+                    .into_raw_sync(),
+                two_days_ago
+                    .text_msg("!cal")
+                    .event_id(event_id!("$old"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    assert_eq!(
+        calendar.sent().await,
+        [
+            line(HOUSE, HELP),
+            line(HOUSE, HELP),
+            line(HOUSE, HELP),
+            line(HOUSE, HELP),
+            line(HOUSE, HELP),
+        ]
+    );
+
+    // each summary command answers once
+    calendar
+        .deliver(
+            HOUSE,
+            vec![
+                alice
+                    .text_msg("!today")
+                    .event_id(event_id!("$today"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("!Week")
+                    .event_id(event_id!("$week"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("!month")
+                    .event_id(event_id!("$month"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("!next one")
+                    .event_id(event_id!("$next"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    assert_eq!(calendar.sent().await.len(), 9);
+
+    // any room the bot is in, an admin's direct chat too
+    calendar
+        .deliver(
+            ELSEWHERE,
+            vec![from(ELSEWHERE, ALICE)
+                .text_msg("!cal")
+                .event_id(event_id!("$else"))
+                .into_raw_sync()],
+        )
+        .await;
+    calendar
+        .deliver(
+            ADMIN_DM,
+            vec![
+                from(ADMIN_DM, ADMIN)
+                    .text_msg("!cal")
+                    .event_id(event_id!("$dm"))
+                    .into_raw_sync(),
+                from(ADMIN_DM, ADMIN)
+                    .text_msg("!admin status")
+                    .event_id(event_id!("$console"))
+                    .into_raw_sync(),
+                from(ADMIN_DM, ALICE)
+                    .text_msg("!cal")
+                    .event_id(event_id!("$guest"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+    assert_eq!(
+        calendar.sent().await[9..],
+        [
+            line(ELSEWHERE, HELP),
+            line(ADMIN_DM, HELP),
+            line(ADMIN_DM, "🤖 test-bot 0.0.0"),
+            line(ADMIN_DM, HELP),
+        ]
+    );
+}

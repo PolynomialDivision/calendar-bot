@@ -1096,6 +1096,9 @@ fn install_message_handler(state: &BotState) {
 }
 
 #[cfg(test)]
+mod inbound_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
