@@ -24,7 +24,7 @@ use mxbot_common::{
     Bot,
 };
 use serde::{Deserialize, Serialize};
-use tokio::{time::sleep, time::Duration as TokioDuration};
+use tokio::time::Duration as TokioDuration;
 use tracing::{error, info, warn};
 
 // ── Config ────────────────────────────────────────────────────────────────────
@@ -866,16 +866,20 @@ impl Check {
     }
 }
 
-/// Check the rest of the week every [`UPDATE_CHECK`], reporting each check to `alive`.
+/// Check the rest of the week every [`UPDATE_CHECK`], the first at the start, reporting each
+/// check to `alive`. A failed check waits for the next, as a good one does.
 async fn update_loop(state: BotState, alive: Alive) {
-    alive.expect_every(std::time::Duration::from_secs(
-        UPDATE_CHECK.num_seconds() as u64
-    ));
-    loop {
-        alive.tick();
-        check_week_update(&state).await.report(&alive);
-        sleep(TokioDuration::from_secs(UPDATE_CHECK.num_seconds() as u64)).await;
-    }
+    let every = TokioDuration::from_secs(UPDATE_CHECK.num_seconds() as u64);
+    let report = alive.clone();
+    schedule::Every::new("week update", every)
+        .run(Some(alive), move || {
+            let (state, alive) = (state.clone(), report.clone());
+            async move {
+                check_week_update(&state).await.report(&alive);
+                Outcome::Done
+            }
+        })
+        .await
 }
 
 #[cfg(test)]
