@@ -274,7 +274,7 @@ async fn a_command_the_server_sends_twice_is_answered_once() {
 async fn the_week_update_looks_at_the_start_and_then_every_half_hour() {
     use mxbot_common::supervise::{report, snapshot};
     let calendar = calendar_bot().await;
-    let name = "week update under test";
+    let name = "week update loop under test";
     let task = tokio::spawn(update_loop(calendar.state.clone(), report(name)));
     let status = || snapshot().into_iter().find(|t| t.name == name).unwrap();
     for _ in 0..100 {
