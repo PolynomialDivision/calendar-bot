@@ -267,3 +267,27 @@ async fn a_command_the_server_sends_twice_is_answered_once() {
     calendar.deliver(HOUSE, vec![asked()]).await;
     assert_eq!(calendar.sent().await, [line(HOUSE, HELP)]);
 }
+
+/// The week update looks at the week once at the start, reports it, expects a look every half
+/// hour, and does not look again before then.
+#[tokio::test]
+async fn the_week_update_looks_at_the_start_and_then_every_half_hour() {
+    use mxbot_common::supervise::{report, snapshot};
+    let calendar = calendar_bot().await;
+    let name = "week update under test";
+    let task = tokio::spawn(update_loop(calendar.state.clone(), report(name)));
+    let status = || snapshot().into_iter().find(|t| t.name == name).unwrap();
+    for _ in 0..100 {
+        if status().ok_total + status().idle_total > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    task.abort();
+    let t = status();
+    assert_eq!((t.ok_total + t.idle_total, t.failed_total), (1, 0));
+    assert_eq!(t.expected, Some(std::time::Duration::from_secs(30 * 60)));
+    assert_eq!(t.next_due, None);
+    assert!(calendar.sent().await.is_empty());
+}
