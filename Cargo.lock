@@ -1258,7 +1258,7 @@ dependencies = [
 [[package]]
 name = "house-calendar"
 version = "0.1.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#fff9a30e695f30cb01d00b3cc51c1a8d250bc949"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#87c98396e3138a95a6d63dcd4275928be6f72acf"
 dependencies = [
  "anyhow",
  "calcard",
@@ -1273,7 +1273,7 @@ dependencies = [
 [[package]]
 name = "house-directory"
 version = "0.1.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#fff9a30e695f30cb01d00b3cc51c1a8d250bc949"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#87c98396e3138a95a6d63dcd4275928be6f72acf"
 dependencies = [
  "anyhow",
  "ruma",
@@ -1311,9 +1311,9 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -2329,7 +2329,7 @@ dependencies = [
 [[package]]
 name = "mxbot-common"
 version = "0.2.0"
-source = "git+https://github.com/PolynomialDivision/mxbot-common#fff9a30e695f30cb01d00b3cc51c1a8d250bc949"
+source = "git+https://github.com/PolynomialDivision/mxbot-common#87c98396e3138a95a6d63dcd4275928be6f72acf"
 dependencies = [
  "anyhow",
  "chrono",
