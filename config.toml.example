@@ -32,6 +32,19 @@ post_if_empty = false
 # post the rest of the week again with them marked (🆕, 📅, ❌). At most once
 # an hour, not from 22:00 to 07:00, and not while a calendar is unreachable.
 updates = true
+# How such a change is told: the overview itself is edited to show the week as
+# it is now (quietly: an edit notifies nobody), and a note in its thread says
+# what changed, one line per event ("🆕 Wed 2 Dec 20:00 Film night",
+# "📅 … (was …)", "❌ …", "📅 … → <day in another week>"); each change once. The
+# note goes like the post it replaces (a plain message, no mention). Where the
+# overview was deleted, or the bot has none in a room (posted by an older
+# version), the rest of the week is posted again as above. false: always that.
+edit_overview = true
+# Pin the current overview in each room, unpinning the bot's last one; pins of
+# others stay. Needs the power level for pinned events (m.room.pinned_events)
+# in the room: without it nothing is pinned (logged once, nothing said in the
+# room). A pin someone takes away is not put back.
+pin = true
 
 # Monthly overview: posted on the configured day of each month.
 [calendar.monthly]

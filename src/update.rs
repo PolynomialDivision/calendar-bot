@@ -29,6 +29,15 @@ pub struct WeekSnapshot {
     /// the snapshot: the events of a calendar that was missing are not new.
     pub complete: bool,
     pub events: BTreeMap<String, Seen>,
+    /// The overview's message in each room it went to (room ID → event ID): edited when the week
+    /// changes, its thread the place for what changed. Not written while empty, so the file of
+    /// an overview without them reads as before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub messages: BTreeMap<String, String>,
+    /// The overview the bot pinned last in each room (room ID → event ID): unpinned when the
+    /// next one is pinned. Not written while empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned: BTreeMap<String, String>,
 }
 
 impl WeekSnapshot {
@@ -58,7 +67,21 @@ impl WeekSnapshot {
             posted_at,
             complete,
             events,
+            messages: BTreeMap::new(),
+            pinned: BTreeMap::new(),
         }
+    }
+
+    /// The first day the overview covers (it covers seven).
+    pub fn first_day(&self) -> NaiveDate {
+        self.until - chrono::Duration::days(6)
+    }
+
+    /// This snapshot with the messages and pins of `before`: the same overview, seen anew.
+    pub fn of_the_same_overview(mut self, before: &WeekSnapshot) -> Self {
+        self.messages = before.messages.clone();
+        self.pinned = before.pinned.clone();
+        self
     }
 }
 

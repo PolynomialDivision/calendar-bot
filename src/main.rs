@@ -1,4 +1,5 @@
 use mxbot_common::calendar::{caldav, ics};
+mod pinning;
 mod render;
 mod update;
 
@@ -13,8 +14,11 @@ use mxbot_common::{
     command::{Commands, Spec},
     config::{MatrixConfig, SecurityConfig, TimeOfDay},
     dispatch::{self, Call, Event, InboundBuilder},
+    format::Notify,
+    matrix_sdk::ruma::{OwnedEventId, OwnedRoomId},
     persist::{IfDamaged, JsonFile, NotSaved},
     schedule::{self, Delivery, Job, JsonLedger, Outcome, Rule, Slot},
+    send::{self, Retry, SendKey},
     settings::Settings,
     supervise::{supervise_ticking, Alive},
     Bot,
@@ -104,6 +108,13 @@ struct WeeklySummaryConfig {
     /// or cancelled after the overview. Default: on.
     #[serde(default = "default_true")]
     updates: bool,
+    /// When the week changed: edit the overview (quietly) and say what changed in its thread,
+    /// instead of posting the rest of the week again. Default: on.
+    #[serde(default = "default_true")]
+    edit_overview: bool,
+    /// Pin the current overview (the one before unpinned), where the bot may. Default: on.
+    #[serde(default = "default_true")]
+    pin: bool,
 }
 
 impl Default for WeeklySummaryConfig {
@@ -114,6 +125,8 @@ impl Default for WeeklySummaryConfig {
             time: default_reminder_time(),
             post_if_empty: false,
             updates: true,
+            edit_overview: true,
+            pin: true,
         }
     }
 }
@@ -172,6 +185,8 @@ struct Schedule {
     weekly_time: TimeOfDay,
     weekly_post_if_empty: bool,
     weekly_updates: bool,
+    weekly_edit_overview: bool,
+    weekly_pin: bool,
     monthly_enabled: bool,
     monthly_day: u32,
     monthly_time: TimeOfDay,
@@ -189,6 +204,8 @@ impl Schedule {
             weekly_time: config.weekly.time,
             weekly_post_if_empty: config.weekly.post_if_empty,
             weekly_updates: config.weekly.updates,
+            weekly_edit_overview: config.weekly.edit_overview,
+            weekly_pin: config.weekly.pin,
             monthly_enabled: config.monthly.enabled,
             monthly_day: config.monthly.day,
             monthly_time: config.monthly.time,
@@ -211,6 +228,7 @@ struct BotState {
     week: WeekStore,
     /// How long a week update keeps retrying a homeserver that does not answer ([`SEND_FOR`]).
     send_for: TokioDuration,
+    pin_refusals: pinning::Refusals,
 }
 
 // ── Posted markers ────────────────────────────────────────────────────────────
@@ -268,10 +286,30 @@ impl WeekStore {
         self.file.read(Clone::clone)
     }
 
-    /// The weekly overview sets it, whatever it was.
-    async fn set(&self, week: update::WeekSnapshot) {
+    /// The weekly overview sets it, whatever it was; what the bot pinned stays known (to unpin
+    /// it when the new one is pinned).
+    async fn set(&self, mut week: update::WeekSnapshot) {
         self.file
-            .change(|snapshot| *snapshot = Some(week))
+            .change(|snapshot| {
+                if let Some(before) = snapshot.take() {
+                    week.pinned = before.pinned;
+                }
+                *snapshot = Some(week)
+            })
+            .await
+            .unwrap_or_else(NotSaved::logged);
+    }
+
+    /// `event` is pinned in `room`, if it still is the overview there.
+    async fn pinned(&self, room: &str, event: &str) {
+        self.file
+            .change(|snapshot| {
+                if let Some(week) = snapshot {
+                    if week.messages.get(room).map(String::as_str) == Some(event) {
+                        week.pinned.insert(room.to_owned(), event.to_owned());
+                    }
+                }
+            })
             .await
             .unwrap_or_else(NotSaved::logged);
     }
@@ -392,22 +430,22 @@ async fn post_scheduled(
     post_if_empty: bool,
     run: &Run,
     message: impl FnOnce() -> render::Message,
-) -> Outcome {
+) -> (Outcome, Vec<(OwnedRoomId, OwnedEventId)>) {
     if loaded.all_failed() {
         error!("Skipping {what}: no calendar source could be loaded");
-        return Outcome::RetryIn(RETRY_AFTER);
+        return (Outcome::RetryIn(RETRY_AFTER), Vec::new());
     }
     let count = loaded.event_count();
     if count == 0 && !post_if_empty {
         info!("No events for the {what}, staying silent");
-        return Outcome::Skipped;
+        return (Outcome::Skipped, Vec::new());
     }
     let (plain, html) = message();
     info!("Posting {what} ({count} event(s)) to Matrix");
-    state
+    let delivered = state
         .post(what, &plain, &html, &run.key, run.deadline)
-        .await
-        .outcome(RETRY_AFTER)
+        .await;
+    (delivered.outcome(RETRY_AFTER), delivered.sent)
 }
 
 // The next and last runs are the shared schedule's (mxbot_common::schedule::Rule);
@@ -630,10 +668,11 @@ async fn check_and_post(
                 render::day_message(today, today, &loaded.days[0].1, loaded.failed, loaded.total)
             })
             .await
+            .0
         }
         Summary::Weekly => {
             let loaded = load(state, today, 7).await;
-            let outcome = post_scheduled(state, what, &loaded, post_if_empty, run, || {
+            let (outcome, sent) = post_scheduled(state, what, &loaded, post_if_empty, run, || {
                 render::range_message(
                     &render::week_title(today),
                     &loaded.days,
@@ -645,13 +684,18 @@ async fn check_and_post(
             .await;
             // Also after a silent (empty) week: an event added later is news.
             if !matches!(outcome, Outcome::RetryIn(_)) {
-                let week = update::WeekSnapshot::of(
+                let mut week = update::WeekSnapshot::of(
                     &loaded.days,
                     today + Duration::days(6),
                     run.now,
                     loaded.failed == 0,
                 );
+                week.messages = sent
+                    .iter()
+                    .map(|(room, event)| (room.to_string(), event.to_string()))
+                    .collect();
                 state.week.set(week).await;
+                pinning::keep_pinned(state).await;
             }
             outcome
         }
@@ -671,6 +715,7 @@ async fn check_and_post(
                 )
             })
             .await
+            .0
         }
     }
 }
@@ -788,7 +833,14 @@ async fn check_week_update(state: &BotState, now: NaiveDateTime) -> Check {
         return Check::Idle;
     }
     let today = now.date();
-    let loaded = load(state, today, NEXT_LOOKAHEAD_DAYS).await;
+    // With an overview to edit, from its first day: the edit shows its whole week again.
+    let edit = state.schedule.get().weekly_edit_overview && !before.messages.is_empty();
+    let from = match edit {
+        true => before.first_day().min(today),
+        false => today,
+    };
+    let past = (today - from).num_days();
+    let loaded = load(state, from, past + NEXT_LOOKAHEAD_DAYS).await;
     // A missing calendar would look like cancelled events.
     if loaded.failed > 0 {
         warn!(
@@ -797,11 +849,13 @@ async fn check_week_update(state: &BotState, now: NaiveDateTime) -> Check {
         );
         return Check::load_failed(&loaded);
     }
+    let rest = &loaded.days[(past as usize).min(loaded.days.len())..];
     let in_week = ((before.until - today).num_days() + 1) as usize;
-    let (week, later) = loaded.days.split_at(in_week.min(loaded.days.len()));
+    let (week, later) = rest.split_at(in_week.min(rest.len()));
     if !before.complete {
         info!("Week update: the last overview missed a calendar, taking this load as its state");
-        let week = update::WeekSnapshot::of(week, before.until, before.posted_at, true);
+        let week = update::WeekSnapshot::of(week, before.until, before.posted_at, true)
+            .of_the_same_overview(&before);
         if !state.week.replace(Some(&before), week).await {
             info!("Week update: an overview came out meanwhile, its snapshot stays");
         }
@@ -817,39 +871,126 @@ async fn check_week_update(state: &BotState, now: NaiveDateTime) -> Check {
         found.marks.len(),
         found.gone.len()
     );
-    let (plain, html) = render::update_message(
-        week,
-        today,
-        &found.marks,
-        &found.gone,
-        loaded.failed,
-        loaded.total,
-    );
-    // The key names this update: the overview it follows and what it says.
-    // Not sent everywhere: the next check tries again, and rooms that have
-    // it get no second copy.
-    let key = format!(
-        "calendar-bot:week-update:{}:{}:{plain}",
-        before.until, before.posted_at
-    );
-    let delivered = state
-        .post(
-            "week update",
-            &plain,
-            &html,
-            &key,
-            Instant::now() + state.send_for,
-        )
-        .await;
+    let shown = ((before.until - from).num_days() + 1) as usize;
+    let told = Told {
+        update: render::update_message(
+            week,
+            today,
+            &found.marks,
+            &found.gone,
+            loaded.failed,
+            loaded.total,
+        ),
+        overview: edit.then(|| {
+            render::range_message(
+                &render::week_title(from),
+                &loaded.days[..shown.min(loaded.days.len())],
+                from,
+                loaded.failed,
+                loaded.total,
+            )
+        }),
+        changes: render::changes_message(week, &found.marks, &found.gone),
+    };
+    let delivered = tell_changes(state, &before, &told).await;
     if let Outcome::RetryIn(_) = delivered.outcome(RETRY_AFTER) {
         warn!("Week update not delivered everywhere, trying again at the next check");
         return Check::Failed("week update not delivered everywhere".to_owned());
     }
-    let week = update::WeekSnapshot::of(week, before.until, now, true);
+    let week =
+        update::WeekSnapshot::of(week, before.until, now, true).of_the_same_overview(&before);
     if !state.week.replace(Some(&before), week).await {
         info!("Week update: an overview came out meanwhile, its snapshot stays");
     }
     Check::Done
+}
+
+/// What a look at a changed week tells.
+struct Told {
+    /// The rest of the week again, marked, as a message of its own (where there is no overview
+    /// to edit, and with editing switched off: as before).
+    update: render::Message,
+    /// The whole week as it is now: the overview's new text (editing switched on).
+    overview: Option<render::Message>,
+    /// What changed, one line per event: in the overview's thread.
+    changes: render::Message,
+}
+
+/// Tell each broadcast room that the week changed. Where the overview is (and editing is on),
+/// it is edited quietly and the changes go into its thread; where it is gone or there is none,
+/// the rest of the week goes out again as a message of its own. The transaction IDs come from
+/// the overview's snapshot and what is said: tried again at the next check, a room that has it
+/// gets nothing twice.
+async fn tell_changes(
+    state: &BotState,
+    before: &update::WeekSnapshot,
+    told: &Told,
+) -> schedule::Delivered {
+    let deadline = Instant::now() + state.send_for;
+    let occasion = format!("{}:{}", before.until, before.posted_at);
+    let key = |what: &str, message: &render::Message| {
+        SendKey::made(format!("calendar-bot:{what}:{occasion}:{}", message.0))
+    };
+    let mut delivered = schedule::Delivered::default();
+    for room in state.bot.broadcast_rooms() {
+        let room_id = room.room_id().to_owned();
+        let overview = told.overview.as_ref().and_then(|text| {
+            let event = before.messages.get(room_id.as_str())?;
+            Some((text, OwnedEventId::try_from(event.as_str()).ok()?))
+        });
+        let update = || async {
+            let message = render::matrix_message(told.update.clone());
+            send::post_with(
+                &room,
+                &message,
+                &key("week-update", &told.update),
+                Retry::until(deadline),
+            )
+            .await
+        };
+        let sent = match overview {
+            None => update().await,
+            Some((text, event)) => match send::target(&room, &event).await {
+                send::Target::There { .. } => {
+                    let edit = render::matrix_message(text.clone()).edit(&event, Notify::Nobody);
+                    let note = render::matrix_message(told.changes.clone())
+                        .thread_fallback(&event, &event);
+                    match send::post_with(
+                        &room,
+                        &edit,
+                        &key("week-edit", text),
+                        Retry::until(deadline),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            send::post_with(
+                                &room,
+                                &note,
+                                &key("week-changes", &told.changes),
+                                Retry::until(deadline),
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                send::Target::Gone => {
+                    info!(room_id = %room_id, "The weekly overview is gone: the week update as a message of its own");
+                    update().await
+                }
+                send::Target::Unsure(e) => Err(e),
+            },
+        };
+        match sent {
+            Ok(event) => delivered.sent.push((room_id, event)),
+            Err(e) => {
+                error!("Failed to send week update to {room_id}: {e}");
+                delivered.failed.push((room_id, e));
+            }
+        }
+    }
+    delivered
 }
 
 /// How a check of the week went, for the status file (the check's behaviour does not
@@ -890,6 +1031,7 @@ async fn update_loop(state: BotState, alive: Alive) {
         .run(Some(alive), move || {
             let (state, alive) = (state.clone(), report.clone());
             async move {
+                pinning::keep_pinned(&state).await;
                 let now = state.zone.now().naive_local();
                 check_week_update(&state, now).await.report(&alive);
                 Outcome::Done
@@ -1006,6 +1148,8 @@ const ADMIN_HELP: &str = "⚙️ Settings (!admin settings):\n\
 daily_*, weekly_*, monthly_*\n\
 with enabled, time, day, post_if_empty\n\
 weekly_updates: post the rest of the week again after changes\n\
+weekly_edit_overview: edit the overview instead, changes in its thread\n\
+weekly_pin: pin the current weekly overview\n\
 \n\
 👥 For everyone:\n\
 !today · !week · !month · !next · !calendar";
@@ -1063,6 +1207,7 @@ async fn main() -> Result<()> {
         posted: PostedStore::load(store_path.join("posted.json")).await?,
         week: WeekStore::load(store_path.join("week.json")).await?,
         send_for: SEND_FOR,
+        pin_refusals: pinning::Refusals::default(),
     };
 
     inbound(&state).start().await?;
@@ -1272,6 +1417,8 @@ mod tests {
             weekly_time: time,
             weekly_post_if_empty: false,
             weekly_updates: true,
+            weekly_edit_overview: true,
+            weekly_pin: true,
             monthly_enabled: true,
             monthly_day: 1,
             monthly_time: time,
@@ -1454,6 +1601,8 @@ mod tests {
                     ),
                 ),
             ]),
+            messages: Default::default(),
+            pinned: Default::default(),
         };
         let dir = tempfile_dir::Dir::new("week-before");
         let path = dir.path.join("week.json");
@@ -1485,9 +1634,47 @@ mod tests {
             posted_at: at(2026, 10, 26, 7, 0),
             complete: false,
             events: std::collections::BTreeMap::new(),
+            messages: Default::default(),
+            pinned: Default::default(),
         };
         store.set(next.clone()).await;
         assert_eq!(WeekStore::load(path).await.unwrap().get(), Some(next));
+    }
+
+    /// `week.json` with the overview's messages and pins, as this version writes it: the image
+    /// before reads it (its `WeekSnapshot`, copied here) and goes on from the same week.
+    #[tokio::test]
+    async fn the_image_before_reads_the_week_with_its_messages_and_pins() {
+        use mxbot_common::matrix_sdk::ruma::exports::serde_json;
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct SeenBefore {
+            summary: String,
+            starts_at: NaiveDateTime,
+            last_day: NaiveDate,
+            all_day: bool,
+        }
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct WeekBefore {
+            until: NaiveDate,
+            posted_at: NaiveDateTime,
+            complete: bool,
+            events: std::collections::BTreeMap<String, SeenBefore>,
+        }
+        let dir = tempfile_dir::Dir::new("week-messages");
+        let path = dir.path.join("week.json");
+        let before: Option<WeekBefore> = serde_json::from_str(WEEK_BEFORE).unwrap();
+        let mut week: update::WeekSnapshot = serde_json::from_str::<Option<_>>(WEEK_BEFORE)
+            .unwrap()
+            .unwrap();
+        week.messages
+            .insert("!house:example.org".into(), "$overview".into());
+        week.pinned
+            .insert("!house:example.org".into(), "$last-week".into());
+        WeekStore::load(path.clone()).await.unwrap().set(week).await;
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("\"messages\"") && written.contains("\"pinned\""));
+        let read: Option<WeekBefore> = serde_json::from_str(&written).unwrap();
+        assert_eq!(read, before);
     }
 
     #[tokio::test]
@@ -1616,6 +1803,11 @@ mod tests {
         assert_eq!(schedule.weekly_time, TimeOfDay::new(18, 30));
         assert!(schedule.weekly_updates);
         assert!(!schedule.monthly_enabled);
+        assert!(schedule.weekly_edit_overview && schedule.weekly_pin);
+        let config: CalendarConfig =
+            toml::from_str("sources = []\n[weekly]\nedit_overview = false\npin = false").unwrap();
+        let schedule = Schedule::from_config(&config);
+        assert!(!schedule.weekly_edit_overview && !schedule.weekly_pin);
     }
 
     // ── The shared schedule, as calendar-bot uses it ─────────────────────────

@@ -246,6 +246,68 @@ pub fn update_message(
     titled(&title, plain, html, failed, total)
 }
 
+/// What changed in the rest of the week, one line per event (in the overview's thread): new
+/// and moved events in the order of the week, then the cancelled ones, then those moved to
+/// another week.
+pub fn changes_message(
+    days: &[(NaiveDate, Vec<DayEntry>)],
+    marks: &HashMap<String, Mark>,
+    gone: &[Gone],
+) -> Message {
+    let title = "🔄 Calendar update";
+    let mut plain = vec![title.to_owned()];
+    let mut html = vec![format!("<strong>{title}</strong>")];
+    let mut line = |mark: &str, when: String, summary: &str, after: String| {
+        let title = truncate(summary, MAX_TITLE_CHARS);
+        let title = if title.is_empty() {
+            "(no title)".to_owned()
+        } else {
+            title
+        };
+        plain.push(format!("{mark} {when} {title}{after}"));
+        html.push(format!(
+            "{mark} {when} <strong>{}</strong>{}",
+            html_escape(&title),
+            html_escape(&after)
+        ));
+    };
+    let mut told = std::collections::HashSet::new();
+    for entry in days.iter().flat_map(|(_, entries)| entries) {
+        let Some(mark) = marks.get(&entry.key) else {
+            continue;
+        };
+        if !told.insert(&entry.key) {
+            continue;
+        }
+        let all_day = matches!(entry.time, EntryTime::AllDay);
+        let when = moment(entry.starts_at, all_day);
+        match mark {
+            Mark::New => line("🆕", when, &entry.summary, String::new()),
+            Mark::Moved(from) => line(
+                "📅",
+                when,
+                &entry.summary,
+                format!(" (was {})", moment(*from, all_day)),
+            ),
+        }
+    }
+    for cancelled in [true, false] {
+        for g in gone.iter().filter(|g| g.moved_to.is_none() == cancelled) {
+            let when = moment(g.starts_at, g.all_day);
+            match g.moved_to {
+                None => line("❌", when, &g.summary, String::new()),
+                Some(to) => line(
+                    "📅",
+                    when,
+                    &g.summary,
+                    format!(" → {}", moment(to, g.all_day)),
+                ),
+            }
+        }
+    }
+    join(plain, html)
+}
+
 /// "Tue 21 Oct 14:00", or without the time for an all-day event.
 fn moment(at: NaiveDateTime, all_day: bool) -> String {
     if all_day {

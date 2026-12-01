@@ -65,6 +65,7 @@ async fn calendar_bot() -> Calendar {
         posted: PostedStore::load(store.join("posted.json")).await.unwrap(),
         week: WeekStore::load(store.join("week.json")).await.unwrap(),
         send_for: SEND_FOR,
+        pin_refusals: pinning::Refusals::default(),
     };
     let inbound = inbound(&state).start().await.unwrap();
     Calendar {
