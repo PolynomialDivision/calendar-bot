@@ -291,3 +291,75 @@ async fn the_week_update_looks_at_the_start_and_then_every_half_hour() {
     assert_eq!(t.next_due, None);
     assert!(calendar.sent().await.is_empty());
 }
+
+/// A weekly overview that comes out while an update check loads the calendars: its snapshot
+/// stays, the check does not put one from the week before back over it (after which no change
+/// would be reported until the next overview).
+#[tokio::test]
+async fn an_overview_set_while_an_update_check_loads_is_kept() {
+    let calendar = calendar_bot().await;
+    // a calendar with one event on Thursday, slow to answer
+    let source = mxbot_common::testing::wiremock::MockServer::start().await;
+    mxbot_common::testing::wiremock::Mock::given(
+        mxbot_common::testing::wiremock::matchers::method("GET"),
+    )
+    .respond_with(
+        mxbot_common::testing::wiremock::ResponseTemplate::new(200)
+            .set_body_string(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:plenum\r\n\
+                     DTSTART:20261203T190000\r\nDTEND:20261203T210000\r\nSUMMARY:Plenum\r\n\
+                     END:VEVENT\r\nEND:VCALENDAR\r\n",
+            )
+            .set_delay(std::time::Duration::from_millis(600)),
+    )
+    .mount(&source)
+    .await;
+    let config: CalendarConfig = toml::from_str(&format!(
+        "[[sources]]\nics_url = \"{}/house.ics\"\n[weekly]\nenabled = true",
+        source.uri()
+    ))
+    .unwrap();
+    let state = BotState {
+        schedule: Settings::load(
+            calendar.store.join("settings.json"),
+            Schedule::from_config(&config),
+        )
+        .await
+        .unwrap(),
+        config,
+        ..calendar.state.clone()
+    };
+    let at = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
+    let week_of = |posted: &str| {
+        update::WeekSnapshot::of(
+            &[],
+            NaiveDate::from_ymd_opt(2026, 12, 6).unwrap(),
+            at(posted),
+            true,
+        )
+    };
+    // the overview of Monday showed nothing; Wednesday noon a check finds the plenum
+    state.week.set(week_of("2026-11-30 08:00")).await;
+    let check = tokio::spawn({
+        let state = state.clone();
+        async move { check_week_update(&state, at("2026-12-02 12:00")).await }
+    });
+    // meanwhile a new overview is out
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let overview = week_of("2026-12-02 12:00");
+    state.week.set(overview.clone()).await;
+    check.await.unwrap();
+    assert_eq!(state.week.get(), Some(overview));
+
+    // without an overview in between, what the check found is the week's snapshot
+    state.week.set(week_of("2026-11-30 08:00")).await;
+    check_week_update(&state, at("2026-12-02 13:00")).await;
+    let kept = state.week.get().unwrap();
+    assert_eq!(
+        (
+            kept.posted_at,
+            kept.events.keys().map(String::as_str).collect::<Vec<_>>()
+        ),
+        (at("2026-12-02 13:00"), vec!["plenum"])
+    );
+}

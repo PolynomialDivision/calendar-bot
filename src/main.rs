@@ -266,12 +266,32 @@ impl WeekStore {
         self.file.read(Clone::clone)
     }
 
-    /// The weekly overview and the update check may both set it: one after the other.
+    /// The weekly overview sets it, whatever it was.
     async fn set(&self, week: update::WeekSnapshot) {
         self.file
             .change(|snapshot| *snapshot = Some(week))
             .await
             .unwrap_or_else(NotSaved::logged);
+    }
+
+    /// The update check replaces the snapshot it read (`read`) with `week`, but only if it is
+    /// still that one: an overview that came out while the check loaded the calendars stays.
+    /// Whether it was replaced.
+    async fn replace(
+        &self,
+        read: Option<&update::WeekSnapshot>,
+        week: update::WeekSnapshot,
+    ) -> bool {
+        self.file
+            .change(|snapshot| {
+                let same = snapshot.as_ref() == read;
+                if same {
+                    *snapshot = Some(week);
+                }
+                same
+            })
+            .await
+            .unwrap_or_else(NotSaved::logged)
     }
 }
 
@@ -747,7 +767,9 @@ async fn check_week_update(state: &BotState, now: NaiveDateTime) -> Check {
         if loaded.failed == 0 {
             info!("Week update: no snapshot of this week's overview, taking the calendar as it is now");
             let week = update::WeekSnapshot::of(&loaded.days, until, run, true);
-            state.week.set(week).await;
+            if !state.week.replace(None, week).await {
+                info!("Week update: an overview came out meanwhile, its snapshot stays");
+            }
             return Check::Done;
         }
         return Check::load_failed(&loaded);
@@ -770,15 +792,10 @@ async fn check_week_update(state: &BotState, now: NaiveDateTime) -> Check {
     let (week, later) = loaded.days.split_at(in_week.min(loaded.days.len()));
     if !before.complete {
         info!("Week update: the last overview missed a calendar, taking this load as its state");
-        state
-            .week
-            .set(update::WeekSnapshot::of(
-                week,
-                before.until,
-                before.posted_at,
-                true,
-            ))
-            .await;
+        let week = update::WeekSnapshot::of(week, before.until, before.posted_at, true);
+        if !state.week.replace(Some(&before), week).await {
+            info!("Week update: an overview came out meanwhile, its snapshot stays");
+        }
         return Check::Done;
     }
     let found = update::changes(&before, week, later, now);
@@ -819,10 +836,10 @@ async fn check_week_update(state: &BotState, now: NaiveDateTime) -> Check {
         warn!("Week update not delivered everywhere, trying again at the next check");
         return Check::Failed("week update not delivered everywhere".to_owned());
     }
-    state
-        .week
-        .set(update::WeekSnapshot::of(week, before.until, now, true))
-        .await;
+    let week = update::WeekSnapshot::of(week, before.until, now, true);
+    if !state.week.replace(Some(&before), week).await {
+        info!("Week update: an overview came out meanwhile, its snapshot stays");
+    }
     Check::Done
 }
 
