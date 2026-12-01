@@ -355,7 +355,8 @@ async fn load(state: &BotState, from: NaiveDate, days: i64) -> Loaded {
     let mut all = Vec::new();
     let mut failed = 0;
     for (i, src) in state.config.sources.iter().enumerate() {
-        match caldav::fetch_source_ics_events(&state.http, src, from, until).await {
+        match caldav::fetch_source_ics_events(&state.http, src, from, until, &state.zone.tz()).await
+        {
             Ok(events) => {
                 info!("Source {}: {} raw event(s)", i + 1, events.len());
                 all.extend(events);
@@ -1222,7 +1223,7 @@ mod tests {
             BEGIN:VEVENT\r\nUID:3\r\nSUMMARY:Standup\r\nDTSTART:20260901T090000\r\nRRULE:FREQ=DAILY\r\nEXDATE:20260925T090000\r\nEND:VEVENT\r\n\
             BEGIN:VEVENT\r\nUID:4\r\nSUMMARY:Breakfast\r\nDTSTART:20260925T080000\r\nEND:VEVENT\r\n\
             END:VCALENDAR\r\n";
-        let events = ics::parse_ics(ics);
+        let events = ics::parse_ics_in(ics, &Zone::DEFAULT.tz());
         assert_eq!(events.len(), 4);
         assert_eq!(events[0].summary, "Plenum, groß");
         assert_eq!(events[0].location.as_deref(), Some("Küche"));
