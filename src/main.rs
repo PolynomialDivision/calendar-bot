@@ -1386,6 +1386,90 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `week.json` as the image before this one leaves it, every field set.
+    const WEEK_BEFORE: &str = r#"{
+  "until": "2026-10-25",
+  "posted_at": "2026-10-19T07:00:00",
+  "complete": true,
+  "events": {
+    "cleaning-day@house": {
+      "summary": "Cleaning day",
+      "starts_at": "2026-10-24T00:00:00",
+      "last_day": "2026-10-24",
+      "all_day": true
+    },
+    "plenum@house": {
+      "summary": "Plenum",
+      "starts_at": "2026-10-21T19:00:00",
+      "last_day": "2026-10-21",
+      "all_day": false
+    }
+  }
+}"#;
+
+    #[tokio::test]
+    async fn the_week_the_image_before_kept_is_compared_with_after_an_update() {
+        let seen = |summary: &str, starts_at, last_day, all_day| update::Seen {
+            summary: summary.to_owned(),
+            starts_at,
+            last_day,
+            all_day,
+        };
+        let week = update::WeekSnapshot {
+            until: date(2026, 10, 25),
+            posted_at: at(2026, 10, 19, 7, 0),
+            complete: true,
+            events: std::collections::BTreeMap::from([
+                (
+                    "plenum@house".to_owned(),
+                    seen("Plenum", at(2026, 10, 21, 19, 0), date(2026, 10, 21), false),
+                ),
+                (
+                    "cleaning-day@house".to_owned(),
+                    seen(
+                        "Cleaning day",
+                        at(2026, 10, 24, 0, 0),
+                        date(2026, 10, 24),
+                        true,
+                    ),
+                ),
+            ]),
+        };
+        let dir = tempfile_dir::Dir::new("week-before");
+        let path = dir.path.join("week.json");
+        // what the image before writes (`WeekStore::set`: `Some(week)` through `persist`)
+        let written = dir.path.join("written.json");
+        persist::save_json_atomic(&written, &Some(&week))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), WEEK_BEFORE);
+
+        std::fs::write(&path, WEEK_BEFORE).unwrap();
+        let store = WeekStore::load(path.clone()).await.unwrap();
+        let before = store.get();
+        assert_eq!(before.as_ref(), Some(&week));
+        // the week's update checks go on from it (not "no weekly overview yet")
+        let schedule = schedule("monday", TimeOfDay::new(7, 0));
+        assert_eq!(
+            update_wait(at(2026, 10, 21, 12, 0), &schedule, before.as_ref()),
+            None
+        );
+        assert_eq!(
+            update_wait(at(2026, 10, 26, 12, 0), &schedule, before.as_ref()),
+            Some("the week of the last overview is over")
+        );
+
+        // the next overview replaces it, and that is what a restart reads
+        let next = update::WeekSnapshot {
+            until: date(2026, 11, 1),
+            posted_at: at(2026, 10, 26, 7, 0),
+            complete: false,
+            events: std::collections::BTreeMap::new(),
+        };
+        store.set(next.clone()).await;
+        assert_eq!(WeekStore::load(path).await.unwrap().get(), Some(next));
+    }
+
     #[tokio::test]
     async fn the_week_snapshot_survives_a_reload() {
         let dir = std::env::temp_dir().join(format!(
