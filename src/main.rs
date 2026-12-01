@@ -733,11 +733,10 @@ fn missing_snapshot(
     .then_some(run)
 }
 
-/// One check: load the rest of the week (and the weeks after it, to tell
-/// moved from cancelled), compare it with the last overview and post the
-/// rest of the week again when something changed.
-async fn check_week_update(state: &BotState) -> Check {
-    let now = state.zone.now().naive_local();
+/// One check at `now` (local time): load the rest of the week (and the weeks after it, to
+/// tell moved from cancelled), compare it with the last overview and post the rest of the
+/// week again when something changed.
+async fn check_week_update(state: &BotState, now: NaiveDateTime) -> Check {
     let Some(before) = state.week.get() else {
         let posted = state.posted.get(Summary::Weekly);
         let Some(run) = missing_snapshot(now, &state.schedule.get(), posted) else {
@@ -865,7 +864,8 @@ async fn update_loop(state: BotState, alive: Alive) {
         .run(Some(alive), move || {
             let (state, alive) = (state.clone(), report.clone());
             async move {
-                check_week_update(&state).await.report(&alive);
+                let now = state.zone.now().naive_local();
+                check_week_update(&state, now).await.report(&alive);
                 Outcome::Done
             }
         })
