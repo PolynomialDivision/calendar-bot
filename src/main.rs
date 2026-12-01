@@ -6,18 +6,14 @@ use anyhow::{Context, Result};
 #[cfg(test)]
 use chrono::NaiveTime;
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike, Utc, Weekday};
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::{path::PathBuf, time::Instant};
 
 use mxbot_common::{
     clock::Zone,
     command::{Commands, Spec},
     config::{MatrixConfig, SecurityConfig, TimeOfDay},
     dispatch::{self, Call, Event, InboundBuilder},
-    persist,
+    persist::{IfDamaged, JsonFile, NotSaved},
     schedule::{self, Delivery, Job, JsonLedger, Outcome, Rule, Slot},
     settings::Settings,
     supervise::{supervise_ticking, Alive},
@@ -252,36 +248,30 @@ impl PostedStore {
 
 /// The snapshot of the last weekly overview (`store/week.json`), what
 /// [`update_loop`] compares with. A failed write is logged: the next check
-/// would then report the same changes once more.
+/// would then report the same changes once more. A file that does not parse
+/// stops the start.
 #[derive(Clone)]
 struct WeekStore {
-    path: PathBuf,
-    inner: Arc<Mutex<Option<update::WeekSnapshot>>>,
-    /// One save at a time, in order: the weekly overview and the update
-    /// check may both set the snapshot.
-    writer: Arc<tokio::sync::Mutex<()>>,
+    file: JsonFile<Option<update::WeekSnapshot>>,
 }
 
 impl WeekStore {
     async fn load(path: PathBuf) -> Result<Self> {
-        let week: Option<update::WeekSnapshot> = persist::load_json_or_default(&path).await?;
         Ok(Self {
-            path,
-            inner: Arc::new(Mutex::new(week)),
-            writer: Arc::default(),
+            file: JsonFile::open(path, IfDamaged::Fail).await?,
         })
     }
 
     fn get(&self) -> Option<update::WeekSnapshot> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.file.read(Clone::clone)
     }
 
+    /// The weekly overview and the update check may both set it: one after the other.
     async fn set(&self, week: update::WeekSnapshot) {
-        let _writing = self.writer.lock().await;
-        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(week.clone());
-        if let Err(e) = persist::save_json_atomic(&self.path, &Some(week)).await {
-            warn!("Could not save {}: {e:#}", self.path.display());
-        }
+        self.file
+            .change(|snapshot| *snapshot = Some(week))
+            .await
+            .unwrap_or_else(NotSaved::logged);
     }
 }
 
@@ -1109,6 +1099,7 @@ mod inbound_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mxbot_common::persist;
 
     #[test]
     fn week_checks_are_reported_for_the_status_file() {
