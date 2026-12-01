@@ -64,6 +64,7 @@ async fn calendar_bot() -> Calendar {
         zone: Zone::DEFAULT,
         posted: PostedStore::load(store.join("posted.json")).await.unwrap(),
         week: WeekStore::load(store.join("week.json")).await.unwrap(),
+        send_for: SEND_FOR,
     };
     let inbound = inbound(&state).start().await.unwrap();
     Calendar {

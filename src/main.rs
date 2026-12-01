@@ -209,6 +209,8 @@ struct BotState {
     zone: Zone,
     posted: PostedStore,
     week: WeekStore,
+    /// How long a week update keeps retrying a homeserver that does not answer ([`SEND_FOR`]).
+    send_for: TokioDuration,
 }
 
 // ── Posted markers ────────────────────────────────────────────────────────────
@@ -304,6 +306,8 @@ const SEND_FOR: TokioDuration = TokioDuration::from_secs(10 * 60);
 /// send gets no second copy where it arrived), and until when to retry.
 struct Run {
     today: NaiveDate,
+    /// The moment of the run, local time (a weekly overview's snapshot is taken then).
+    now: NaiveDateTime,
     key: String,
     deadline: Instant,
 }
@@ -579,8 +583,10 @@ impl Summary {
     fn run(self, state: &BotState, slot: &Slot) -> Run {
         let window_end = slot.at + self.catch_up_window();
         let left = (window_end - Utc::now()).to_std().unwrap_or_default();
+        let now = state.zone.now().naive_local();
         Run {
-            today: state.zone.now().date_naive(),
+            today: now.date(),
+            now,
             // The slot's date, not its period: a weekly day moved after the post runs
             // again in the same week (see `JsonLedger::open_dated`), and with the week's
             // key the homeserver would answer with the first post.
@@ -642,7 +648,7 @@ async fn check_and_post(
                 let week = update::WeekSnapshot::of(
                     &loaded.days,
                     today + Duration::days(6),
-                    state.zone.now().naive_local(),
+                    run.now,
                     loaded.failed == 0,
                 );
                 state.week.set(week).await;
@@ -694,8 +700,10 @@ async fn post_now(state: BotState, kind: Summary) {
         return;
     }
     info!("Test mode: posting {} immediately", kind.name());
+    let now = state.zone.now().naive_local();
     let run = Run {
-        today: state.zone.now().date_naive(),
+        today: now.date(),
+        now,
         key: format!(
             "calendar-bot:{}:test:{}",
             kind.entry(),
@@ -830,7 +838,7 @@ async fn check_week_update(state: &BotState, now: NaiveDateTime) -> Check {
             &plain,
             &html,
             &key,
-            Instant::now() + SEND_FOR,
+            Instant::now() + state.send_for,
         )
         .await;
     if let Outcome::RetryIn(_) = delivered.outcome(RETRY_AFTER) {
@@ -1054,6 +1062,7 @@ async fn main() -> Result<()> {
         zone,
         posted: PostedStore::load(store_path.join("posted.json")).await?,
         week: WeekStore::load(store_path.join("week.json")).await?,
+        send_for: SEND_FOR,
     };
 
     inbound(&state).start().await?;
@@ -1113,6 +1122,8 @@ fn inbound(state: &BotState) -> InboundBuilder {
 
 #[cfg(test)]
 mod inbound_tests;
+#[cfg(test)]
+mod week_tests;
 
 #[cfg(test)]
 mod tests {
