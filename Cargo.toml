@@ -21,8 +21,3 @@ tracing = "0.1"
 # The mock homeserver (mxbot_common::testing) for what the bot receives.
 mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["testing"] }
 toml = "0.8"
-
-# A panic anywhere ends the bot and Docker restarts it, as a supervised task
-# that ends does (mxbot_common::supervise).
-[profile.release]
-panic = "abort"
